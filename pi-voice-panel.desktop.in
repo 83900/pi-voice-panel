@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=树莓派语音面板
+Comment=启动触屏语音面板
+Exec=/usr/bin/python3 "@PANEL_PATH@"
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;
