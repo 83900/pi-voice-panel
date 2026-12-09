@@ -252,6 +252,7 @@ class Panel:
         self.notice = ""
         self.draft = None
         self.prefix = ""
+        self.previous_draft = ""
         self.target = "codex"
         self.targets = {"codex": "Codex"}
         self.destination_menu = None
@@ -424,13 +425,15 @@ class Panel:
 
     def editor_buttons(self):
         row = self.action_row
-        self.button(26, row, 96, 54, "返回", self.back)
+        self.button(26, row, 89, 54, "返回", self.back)
+        self.button(125, row, 120, 54, "按住重录", self.begin)
+        self.button(255, row, 128, 54, "按住续说", self.add_voice)
         self.destination_label = self.button(
-            134, row, 204, 54,
+            393, row, 174, 54,
             self.destination_title(),
             self.choose_destination,
         )
-        self.send_label = self.button(539, row, 235, 54, "发送到 Mac",
+        self.send_label = self.button(577, row, 197, 54, "发送到 Mac",
                                       self.send, primary=True)
         self.canvas.itemconfigure(self.feedback, text=self.destination_hint())
 
@@ -444,7 +447,6 @@ class Panel:
                 self.canvas.move(tag, 0, 3)
                 self.root.after(100, lambda face=tag: self.canvas.move(face, 0, -3))
                 if action == "record":
-                    self.prefix = ""
                     self.begin()
                 elif self.state == "home" and action != self.root.destroy:
                     self.root.after(70, lambda face=tag, run=action:
@@ -457,12 +459,23 @@ class Panel:
         if self.state == "recording":
             self.stop()
 
-    def begin(self):
+    def begin(self, append=False):
+        if self.state not in ("home", "review"):
+            return
+        from_review = self.state == "review"
+        previous = self.draft.get("1.0", "end-1c") if from_review else ""
         try:
             self.capture = Capture(self.results)
         except OSError:
-            self.home("无法开启 USB 麦克风。")
+            if from_review:
+                self.canvas.itemconfigure(self.feedback, text="无法开启 USB 麦克风。草稿已保留。")
+            else:
+                self.home("无法开启 USB 麦克风。")
             return
+        self.previous_draft = previous
+        self.prefix = previous if append and previous.strip() else ""
+        if self.prefix and not self.prefix.endswith("\n"):
+            self.prefix += "\n"
         self.state = "recording"
         self.editor("正在听", self.prefix, "正在听，文字会逐段出现", animated=True)
         self.draft.configure(state="disabled")
@@ -550,15 +563,12 @@ class Panel:
         self.deliver("", "new")
 
     def shortcut(self, name, prompt):
-        self.prefix = prompt
         self.state = "review"
         self.editor(name, prompt, "快捷提示词 · 可以修改后发送", animated=True)
-        self.button(361, self.action_row, 164, 54, "按住补充", self.add_voice)
 
     def add_voice(self):
         if self.state == "review":
-            self.prefix = self.draft.get("1.0", "end-1c").rstrip() + "\n"
-            self.begin()
+            self.begin(append=True)
 
     def destination_title(self):
         if self.state == "photo":
@@ -591,7 +601,8 @@ class Panel:
                              command=lambda chosen=target: self.set_destination(chosen))
         menu.update_idletasks()
         try:
-            menu.tk_popup(self.canvas.winfo_rootx()+134,
+            x = 134 if self.state == "photo" else 393
+            menu.tk_popup(self.canvas.winfo_rootx()+x,
                           max(0, self.canvas.winfo_rooty()+self.action_row-menu.winfo_reqheight()-4))
         finally:
             menu.grab_release()
@@ -693,11 +704,12 @@ class Panel:
                     self.canvas.grab_release()
                     self.capture = None
                     self.state = "review"
-                    text = self.prefix + (value if event == "final" else "")
+                    recognized = value.strip() if event == "final" else ""
+                    text = self.prefix + recognized if recognized else self.previous_draft
                     self.editor("核对文字", text, "确认片段后发送到电脑")
-                    if event == "error" or not text:
-                        self.canvas.itemconfigure(self.feedback,
-                                                  text=value or "没有识别到文字，请返回重录。")
+                    if not recognized:
+                        message = value if event == "error" else "没有识别到文字，请再试一次。"
+                        self.canvas.itemconfigure(self.feedback, text=message)
         if self.state == "recording":
             seconds = min(30, int(time.monotonic() - self.capture.started))
             self.canvas.itemconfigure(self.clock, text=f"00:{seconds:02}")
