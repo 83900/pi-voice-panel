@@ -73,15 +73,44 @@ def mac_request(path, payload=None):
         raise RuntimeError("连不到 Mac，请检查 SSH 连接后重试。") from None
 
 
-def capture_photo():
-    result = subprocess.run(
-        ["/usr/bin/rpicam-still", "-n", "-t", "350", "--width", "1600", "--height", "1200",
-         "--encoding", "jpg", "-o", "-"],
-        capture_output=True, timeout=12, check=False,
-    )
-    if result.returncode or not result.stdout.startswith(bytes.fromhex("ffd8ff")):
-        raise RuntimeError("摄像头没有拍出照片，请检查连接后重试。")
-    return result.stdout
+class CameraPreview:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.latest = None
+        self.process = subprocess.Popen(
+            ["/usr/bin/rpicam-vid", "-n", "-t", "0", "--width", "1600", "--height", "1200",
+             "--codec", "mjpeg", "--framerate", "10", "--quality", "88", "--flush", "-o", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        threading.Thread(target=self.read_frames, daemon=True).start()
+
+    def read_frames(self):
+        pending = bytearray()
+        start_marker = bytes.fromhex("ffd8")
+        end_marker = bytes.fromhex("ffd9")
+        with self.process.stdout as stream:
+            while chunk := stream.read1(65536):
+                pending.extend(chunk)
+                while pending:
+                    start = pending.find(start_marker)
+                    if start < 0:
+                        # The next chunk may start in the middle of the marker.
+                        del pending[:-1]
+                        break
+                    end = pending.find(end_marker, start+2)
+                    if end < 0:
+                        del pending[:start]
+                        if len(pending) > 8 * 1024 * 1024:
+                            pending.clear()
+                        break
+                    end += 2
+                    # Only the newest frame is needed. Do not queue video or write it to disk.
+                    self.latest = time.monotonic(), bytes(pending[start:end])
+                    del pending[:end]
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.terminate()
 
 
 def transcribe(directory, pcm, finishing=None):
@@ -258,7 +287,11 @@ class Panel:
         self.destination_menu = None
         self.photo = None
         self.photo_preview = None
-        self.photo_task = None
+        self.camera = None
+        self.camera_closing = None
+        self.photo_deadline = None
+        self.photo_frame_seen = None
+        self.photo_seconds = None
         self.photo_target = "downloads"
         root.title("语音面板")
         root.geometry("800x480")
@@ -488,7 +521,7 @@ class Panel:
         self.canvas.itemconfigure(self.editor_label, text="正在生成最终稿…")
 
     def back(self):
-        self.photo_task = None
+        self.stop_camera()
         self.photo = self.photo_preview = None
         if self.capture:
             self.capture.cancel()
@@ -505,49 +538,116 @@ class Panel:
         self.round_rect(26, 75, 209, bottom-75, 20, CARD, BORDER)
         self.round_rect(247, 75, 527, bottom-75, 20, "#10121b", BORDER)
         self.text(47, 106, "摄像头", 15, PLUM, True)
-        self.photo_feedback = self.text(130, 182, "准备拍照", 16, WHITE, True, "center")
-        self.photo_placeholder = self.text(510, (75+bottom)/2, "照片预览", 18, MUTED, False, "center")
+        self.photo_feedback = self.text(130, 182, "点击下方打开实时取景", 13, WHITE, True, "center")
+        self.photo_placeholder = self.text(510, (75+bottom)/2, "摄像头未开启", 18, MUTED, False, "center")
         self.photo_area = (510, (75+bottom)/2, 505, bottom-91)
         self.photo_image = self.canvas.create_image(*self.photo_area[:2])
-        self.button(47, bottom-72, 167, 51, "拍照", self.begin_photo, primary=True)
+        self.camera_button = self.button(47, bottom-72, 167, 51, "开始拍照",
+                                         self.begin_photo, primary=True)
         self.button(26, self.action_row, 96, 54, "返回", self.back)
         self.destination_label = self.button(134, self.action_row, 220, 54,
                                              self.destination_title(), self.choose_destination)
         self.send_label = self.button(539, self.action_row, 235, 54, "传输图片", self.send_photo)
 
     def begin_photo(self):
-        if self.state != "photo" or self.photo_task is not None or self.action is not None:
+        if self.state != "photo" or self.photo_deadline is not None or self.action is not None:
             return
-        self.photo_task = object()
-        self.photo_countdown(self.photo_task, 3)
+        if self.camera is None:
+            self.start_camera()
+        elif self.photo_frame_seen is not None:
+            self.photo_deadline = time.monotonic()+3
+            self.photo_seconds = 3
+            self.show_countdown()
 
-    def photo_countdown(self, task, seconds):
-        if task is not self.photo_task:
+    def start_camera(self):
+        if self.camera_closing and self.camera_closing.process.poll() is None:
+            self.photo_status("摄像头正在切换，请再点一次。")
             return
-        if seconds:
-            self.canvas.itemconfigure(self.photo_feedback, text=str(seconds), font=(FONT, 38, "bold"))
-            self.root.after(1000, lambda: self.photo_countdown(task, seconds-1))
-        else:
-            self.photo_status("正在拍照…")
-            self.background(task, capture_photo)
+        try:
+            self.camera = CameraPreview()
+        except OSError:
+            self.photo_status("摄像头无法启动。")
+            return
+        self.photo = None
+        self.photo_frame_seen = None
+        self.canvas.itemconfigure(self.photo_placeholder, state="normal", text="等待实时画面")
+        self.canvas.itemconfigure(self.photo_image, image="")
+        self.photo_preview = None
+        self.canvas.itemconfigure(self.camera_button, text="正在取景…")
+        self.photo_status("正在打开摄像头…")
+
+    def stop_camera(self):
+        if self.camera is not None:
+            self.camera.stop()
+            self.camera_closing = self.camera
+            self.camera = None
+        self.photo_deadline = None
+        self.photo_seconds = None
+        self.photo_frame_seen = None
+
+    def show_countdown(self):
+        self.canvas.itemconfigure(self.photo_feedback, text=str(self.photo_seconds),
+                                  font=(FONT, 38, "bold"))
+        self.canvas.itemconfigure(self.camera_button, text="拍摄中…")
+
+    def update_camera(self):
+        if self.camera is None:
+            return
+        latest = self.camera.latest
+        now = time.monotonic()
+        if self.camera.process.poll() is not None or now - (latest[0] if latest else self.camera.started) > 5:
+            self.stop_camera()
+            self.canvas.itemconfigure(self.camera_button, text="重新取景")
+            self.photo_status("取景中断，请重新打开摄像头。")
+            return
+        if self.photo_deadline is not None:
+            seconds = max(0, math.ceil(self.photo_deadline-now))
+            if seconds != self.photo_seconds:
+                self.photo_seconds = seconds
+                if seconds:
+                    self.show_countdown()
+                else:
+                    self.photo_status("正在定格…")
+            if latest and latest[0] >= self.photo_deadline:
+                self.stop_camera()
+                try:
+                    self.show_photo(latest[1])
+                except OSError:
+                    self.photo_status("照片无法预览，请重拍。")
+                return
+        if latest and latest[0] != self.photo_frame_seen:
+            first = self.photo_frame_seen is None
+            try:
+                self.display_photo(latest[1])
+            except OSError:
+                return
+            self.photo_frame_seen = latest[0]
+            if first:
+                self.canvas.itemconfigure(self.camera_button, text="拍照")
+                self.photo_status("实时取景。点「拍照」后倒计时 3 秒。")
 
     def photo_status(self, value):
         self.canvas.itemconfigure(self.photo_feedback, text=value, width=175,
                                   font=(FONT, 13, "bold"))
 
-    def show_photo(self, jpeg):
+    def display_photo(self, jpeg):
         with Image.open(BytesIO(jpeg)) as photo:
+            photo.draft("RGB", self.photo_area[2:])
             photo.thumbnail(self.photo_area[2:], Image.Resampling.LANCZOS)
             pixels = BytesIO()
             photo.convert("RGB").save(pixels, "PPM")
             self.photo_preview = tk.PhotoImage(master=self.root, data=pixels.getvalue(), format="PPM")
         self.canvas.itemconfigure(self.photo_image, image=self.photo_preview)
         self.canvas.itemconfigure(self.photo_placeholder, state="hidden")
+
+    def show_photo(self, jpeg):
+        self.canvas.itemconfigure(self.camera_button, text="重新取景")
+        self.display_photo(jpeg)
         self.photo = jpeg
-        self.photo_status("已拍照。可以重拍或传输。")
+        self.photo_status("已拍照。可以重新取景或传输。")
 
     def send_photo(self):
-        if self.state != "photo" or self.photo_task is not None or self.action is not None:
+        if self.state != "photo" or self.camera is not None or self.action is not None:
             return
         if self.photo is None:
             self.photo_status("请先拍照。")
@@ -658,15 +758,6 @@ class Panel:
                 self.canvas.itemconfigure(self.connection_dot, fill=LIME if connected else PLUM)
                 self.canvas.itemconfigure(self.connection_halo, fill="#334b44" if connected else "#554873")
                 self.root.after(4500, self.check_connection)
-            elif self.state == "photo" and event is self.photo_task:
-                self.photo_task = None
-                if isinstance(value, bytes):
-                    try:
-                        self.show_photo(value)
-                    except OSError:
-                        self.photo_status("照片无法预览，请重拍。")
-                else:
-                    self.photo_status(value)
             elif self.state == "photo" and event is self.action:
                 self.action = None
                 if isinstance(value, dict):
@@ -710,6 +801,8 @@ class Panel:
                     if not recognized:
                         message = value if event == "error" else "没有识别到文字，请再试一次。"
                         self.canvas.itemconfigure(self.feedback, text=message)
+        if self.state == "photo":
+            self.update_camera()
         if self.state == "recording":
             seconds = min(30, int(time.monotonic() - self.capture.started))
             self.canvas.itemconfigure(self.clock, text=f"00:{seconds:02}")
@@ -719,6 +812,7 @@ class Panel:
         self.root.after(75, self.poll)
 
     def cleanup(self):
+        self.stop_camera()
         if self.capture:
             self.capture.cancel()
 

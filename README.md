@@ -5,7 +5,7 @@
 ## 环境
 
 - 树莓派 5，装有 Raspberry Pi OS Bookworm 桌面系统，使用 X11 或带 XWayland 的桌面会话。启动器默认使用 `DISPLAY=:0`。已用 800 × 480 触屏、USB 麦克风和 OV5647 摄像头验证。
-- 树莓派安装 `python3-tk`、`python3-pil`、`alsa-utils`。拍照需要 `rpicam-still`，可先用 `rpicam-still --list-cameras` 确认摄像头。
+- 树莓派安装 `python3-tk`、`python3-pil`、`alsa-utils`。拍照取景需要 `rpicam-vid`，可先用 `rpicam-vid --list-cameras` 确认摄像头。
 - 参照 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 在树莓派上编译项目，保存在远端用户的 `~/whisper.cpp`。面板需要 `build/bin/whisper-cli` 和 `models/ggml-base.bin`，中文需用多语种 `base`，不要用 `base.en`。
 - Mac 安装 Python 3 和 OpenSSH，能通过 SSH 密钥登录树莓派。首次请核对树莓派的 SSH 主机指纹。本工具保留严格的主机密钥校验。
 - 自动粘贴需要 macOS 给运行桥接的宿主程序（例如终端）授予辅助功能权限。Mac 与树莓派之间需要一条可用的 SSH 路径。若树莓派的 SSH 服务禁用了反向端口转发，需先启用对应功能。
@@ -42,7 +42,7 @@ Mac 主动发起 SSH → 树莓派
 ```
 
 - `start.py` 在 Mac 启动绑定回环地址的 HTTP 服务，分发每次启动生成的随机令牌，并创建 `ssh -R` 转发。
-- `pi_panel.py` 用 Tkinter 做触屏 UI，用 ALSA `arecord` 和本机 Whisper 处理音频，用 `rpicam-still` 拍 JPEG，用 Pillow 缩放预览。
+- `pi_panel.py` 用 Tkinter 做触屏 UI，用 ALSA `arecord` 和本机 Whisper 处理音频，用 `rpicam-vid` 在本机获取 MJPEG 帧，用 Pillow 缩放右侧实时预览。点击拍照后继续取景，3 秒后保存下一帧作为 JPEG。
 - `mac_bridge.py` 的 `GET /health` 返回连接和目标应用，`POST /paste` 接收 JSON 草稿，`POST /image` 接收 JPEG。请求带会话 Bearer 令牌。两边的监听端口均为回环地址。
 - 目标应用按 macOS bundle ID 识别。发送到当前对话时，先在目标应用留下聊天光标。桥接会检查前台应用和可见的焦点信息，通过系统剪贴板粘贴。新建 Codex 文本草稿使用 [官方深层链接](https://learn.chatgpt.com/docs/reference/commands#chats)。应用若不接受剪贴板图片，可选 Mac 下载文件夹。
 - 原始语音留在树莓派上，录音使用临时文件。图片在点传输后才经过隧道。粘贴和打开草稿不会替用户按回车。项目不调用模型 API。
