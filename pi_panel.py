@@ -10,7 +10,6 @@ from pathlib import Path
 import queue
 import signal
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
@@ -19,7 +18,6 @@ import time
 import tkinter as tk
 from urllib import error, request
 import wave
-import zlib
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -28,19 +26,16 @@ INSTALL = Path(__file__).resolve().parent
 WHISPER = Path.home() / "whisper.cpp"
 MAC = "http://127.0.0.1:47631"
 FONT = "Droid Sans Fallback"
-BG, CARD, BORDER = "#191a24", "#151720", "#45495b"
-WHITE, MUTED, PLUM, LIME = "#f6f4ff", "#c3c4d4", "#cbbbff", "#bdebc3"
-INK = "#183346"
+BG, CARD, BORDER = "#b8dced", "#fffefa", "#bdcfd3"
+INK, MUTED, TEAL = "#183346", "#405f70", "#087758"
+GOLD, ORANGE = "#ffcd67", "#ed813d"
 HOME_KEYS = (
-    ("exit", 674, 12, 104, 50),
     ("mic", 22, 80, 260, 280),
     ("camera", 296, 80, 234, 133),
     ("plus", 544, 80, 234, 133),
     ("timer", 296, 227, 234, 133),
     ("plan", 544, 227, 234, 133),
 )
-UTILITY_CAP = ("#414452", "#2b2d3b", "#14151e")
-SEND_CAP = ("#ebffcb", "#b6e47a", "#6b8b45")
 DRAFT_STATUS = {
     "new_draft": "已请 Mac 打开 Codex 新对话。",
     "not_running": "已复制到 Mac。请打开所选应用，再试一次。",
@@ -240,19 +235,19 @@ class Capture:
             self.temp.cleanup()
 
 
-def home_art(canvas):
-    """Render the landscape and tactile key faces once, at double resolution."""
-    def photo(image):
-        image = image.resize((image.width//2, image.height//2), Image.Resampling.LANCZOS)
-        data = BytesIO()
-        image.save(data, "PNG", compress_level=1)
-        return tk.PhotoImage(master=canvas, data=data.getvalue(), format="PNG")
+def scaled_image(canvas, image):
+    image = image.resize((image.width//2, image.height//2), Image.Resampling.LANCZOS)
+    data = BytesIO()
+    image.save(data, "PNG", compress_level=1)
+    return tk.PhotoImage(master=canvas, data=data.getvalue(), format="PNG")
 
-    def gradient(w, h, top, bottom):
-        strip = Image.new("RGB", (1, 2))
-        strip.putdata([top, bottom])
-        return strip.resize((w, h), Image.Resampling.BILINEAR)
+def gradient(w, h, top, bottom):
+    strip = Image.new("RGB", (1, 2))
+    strip.putdata([top, bottom])
+    return strip.resize((w, h), Image.Resampling.BILINEAR)
 
+def panel_art(canvas):
+    """Render the lake and key symbols once, at double resolution."""
     sky = gradient(1600, 960, (184, 220, 237), (255, 233, 195))
     draw = ImageDraw.Draw(sky)
     draw.ellipse((1100, 731, 1244, 875), "#ff9060")
@@ -291,28 +286,11 @@ def home_art(canvas):
     draw.polygon([(0, 875), (166, 901), (273, 949), (525, 960), (0, 960)], INK)
     draw.polygon([(1600, 841), (1490, 903), (1428, 917), (1370, 960), (1600, 960)], INK)
 
-    keys = {}
-    for name, x, y, w, h in HOME_KEYS:
-        depth = 8 if name == "mic" else 6
-        radius = 48 if name == "mic" else 38
-        if name == "exit":
-            depth, radius = 4, 30
-        left, top, right, bottom = 2*x, 2*y, 2*(x+w), 2*(y+h)
-        shadow = Image.new("L", (2*w+64, 2*h+64))
-        ImageDraw.Draw(shadow).rounded_rectangle((32, 46, 2*w+32, 2*h+41), radius, 90)
-        sky.paste("#34465b", (left-32, top-32, left+32+2*w, top+32+2*h),
-                  shadow.filter(ImageFilter.GaussianBlur(9)))
-        gold = name == "mic"
-        draw.rounded_rectangle((left, top+6, right-1, bottom-1), radius, "#c88232" if gold else "#9eaeb4")
-        W, H = w*2, (h-depth)*2
-        key = (gradient(W, H, (255, 224, 129), (255, 184, 71)) if gold else
-               gradient(W, H, (255, 255, 254), (238, 241, 239)))
-        mask = Image.new("L", key.size)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, W-1, H-1), radius, 255)
-        key.putalpha(mask)
-        d = ImageDraw.Draw(key)
-        d.rounded_rectangle((1, 1, W-2, H-2), radius, outline="#ffecad" if gold else "white", width=3)
-        cx = w
+    icons = {}
+    for name in ("mic", "camera", "plus", "timer", "plan", "exit"):
+        icon = Image.new("RGBA", (440, 310))
+        d = ImageDraw.Draw(icon)
+        cx = icon.width // 2
         if name == "mic":
             for sign in (-1, 1):
                 for i, a in enumerate((14, 33, 51, 26, 39, 16, 8)):
@@ -354,48 +332,27 @@ def home_art(canvas):
         elif name == "exit":
             d.line((37, 35, 57, 55), INK, 5)
             d.line((37, 55, 57, 35), INK, 5)
-        keys[name] = photo(key)
-    return photo(sky), keys
+        icons[name] = scaled_image(canvas, icon.crop(icon.getbbox()))
+    return scaled_image(canvas, sky), icons
 
 
-def backdrop(canvas):
-    """Draw a matte, softly lit enclosure without shipping image files."""
-    width, height = 800, 480
-    x_light = [math.exp(-((x-250)/310)**2) for x in range(width)]
-    pixels = bytearray(f"P6\n{width} {height}\n255\n", "ascii")
-    for y in range(height):
-        top_light = math.exp(-((y-36)/250)**2)
-        for x, h in enumerate(x_light):
-            light = h * top_light
-            grain = 2 if (x*13 + y*29 + x*y) % 11 == 0 else 0
-            pixels.extend((23+int(21*light)+grain, 24+int(17*light)+grain,
-                           34+int(26*light)+grain))
-    return tk.PhotoImage(master=canvas, data=bytes(pixels), format="PPM")
-
-
-def cap_image(canvas, width, height, radius, top, bottom):
-    """Give each rounded key face a highlight and a translucent curved edge."""
-    light, dark = (bytes.fromhex(color[1:]) for color in (top, bottom))
-    pixels = bytearray()
-    for y in range(height):
-        mix = y / (height-1)
-        shine = max(0, 4-y)*2
-        face = bytes(min(255, int(a*(1-mix)+b*mix)+shine) for a, b in zip(light, dark))
-        corner_y = max(radius-y, y-(height-1-radius), 0)
-        edge = radius - math.sqrt(max(0, radius**2 - corner_y**2)) if corner_y else 0
-        pixels.append(0)  # PNG row filter
-        for x in range(width):
-            coverage = min(x+1, width-x) - edge
-            pixels.extend(face)
-            pixels.append(int(255*max(0, min(1, coverage))))
-
-    def chunk(name, data):
-        return struct.pack("!I", len(data)) + name + data + struct.pack("!I", zlib.crc32(name+data))
-
-    header = struct.pack("!2I5B", width, height, 8, 6, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-    png += chunk(b"IDAT", zlib.compress(pixels, 3)) + chunk(b"IEND", b"")
-    return tk.PhotoImage(master=canvas, data=png, format="PNG")
+def key_images(canvas, w, h, depth, radius, gold):
+    """Cache the stationary shadow separately so the face can move on press."""
+    radius *= 2
+    base = Image.new("RGBA", (2*w+64, 2*h+64))
+    ImageDraw.Draw(base).rounded_rectangle((32, 46, 2*w+32, 2*h+41), radius, (52, 70, 91, 90))
+    base = base.filter(ImageFilter.GaussianBlur(9))
+    ImageDraw.Draw(base).rounded_rectangle((32, 38, 2*w+31, 2*h+31), radius,
+                                          "#c88232" if gold else "#9eaeb4")
+    width, height = w*2, (h-depth)*2
+    key = (gradient(width, height, (255, 224, 129), (255, 184, 71)) if gold else
+           gradient(width, height, (255, 255, 254), (238, 241, 239)))
+    mask = Image.new("L", key.size)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width-1, height-1), radius, 255)
+    key.putalpha(mask)
+    ImageDraw.Draw(key).rounded_rectangle((1, 1, width-2, height-2), radius,
+                                         outline="#ffecad" if gold else "white", width=3)
+    return scaled_image(canvas, base), scaled_image(canvas, key)
 
 
 class Panel:
@@ -406,8 +363,8 @@ class Panel:
         self.hits = []
         self.key_faces = {}
         self.cap_images = {}
-        self.home_scene, self.home_keys = home_art(self.canvas)
-        self.backdrop = backdrop(self.canvas)
+        self.cards = {}
+        self.backdrop, self.icons = panel_art(self.canvas)
         self.results = queue.Queue()
         self.capture = None
         self.action = None
@@ -450,7 +407,7 @@ class Panel:
     def check_connection(self):
         self.background("connection", lambda: mac_request("/health"))
 
-    def text(self, x, y, value, size=14, color=WHITE, bold=False, anchor="w"):
+    def text(self, x, y, value, size=14, color=INK, bold=False, anchor="w"):
         return self.canvas.create_text(x, y, text=value, fill=color,
                                        font=(FONT, size, "bold" if bold else "normal"), anchor=anchor)
 
@@ -465,7 +422,7 @@ class Panel:
         return self.canvas.create_line(*points, fill=color, width=width,
                                        capstyle="round", joinstyle="round")
 
-    def clear(self, home=False):
+    def clear(self):
         self.dismiss_menu()
         if self.draft is not None:
             self.draft.destroy()
@@ -473,23 +430,25 @@ class Panel:
         self.canvas.delete("all")
         self.hits = []
         self.key_faces = {}
-        if home:
-            self.canvas.create_image(0, 0, image=self.home_scene, anchor="nw")
-            return
         self.canvas.create_image(0, 0, image=self.backdrop, anchor="nw", tags=("backdrop",))
-        border = self.round_rect(8, 7, 784, 466, 25, "", "#515365")
-        self.canvas.addtag_withtag("backdrop", border)
-        border = self.round_rect(10, 9, 780, 462, 23, "", "#242632")
-        self.canvas.addtag_withtag("backdrop", border)
 
-    def keycap(self, x, y, w, h, radius, depth, palette):
-        top, bottom, side = palette
-        self.round_rect(x-2, y+depth-1, w+4, h+3, radius+1, "#0c0d14")
-        self.round_rect(x, y+depth, w, h-depth, radius, side)
-        key = (w, h-depth, radius, top, bottom)
+    def keycap(self, x, y, w, h, radius=14, depth=5, gold=False):
+        key = (w, h, depth, radius, gold)
         if key not in self.cap_images:
-            self.cap_images[key] = cap_image(self.canvas, *key)
-        return self.canvas.create_image(x, y, image=self.cap_images[key], anchor="nw")
+            self.cap_images[key] = key_images(self.canvas, *key)
+        base, face = self.cap_images[key]
+        self.canvas.create_image(x-16, y-16, image=base, anchor="nw")
+        return self.canvas.create_image(x, y, image=face, anchor="nw")
+
+    def card(self, x, y, w, h, radius=20, color=CARD):
+        key = (w, h, radius, color)
+        if key not in self.cards:
+            surface = Image.new("RGBA", (2*w, 2*h+8))
+            draw = ImageDraw.Draw(surface)
+            draw.rounded_rectangle((0, 8, 2*w-1, 2*h+7), radius*2, "#9db1b6")
+            draw.rounded_rectangle((0, 0, 2*w-1, 2*h-1), radius*2, color, "white", 2)
+            self.cards[key] = scaled_image(self.canvas, surface)
+        return self.canvas.create_image(x, y, image=self.cards[key], anchor="nw")
 
     def register_key(self, x, y, w, h, face, action):
         tag = "face" + str(face)
@@ -500,38 +459,33 @@ class Panel:
         self.hits.append((x, y, x+w, y+h, action))
 
     def button(self, x, y, w, h, title, action, primary=False):
-        face = self.keycap(x, y, w, h, 12, 5, SEND_CAP if primary else UTILITY_CAP)
-        label = self.text(x+w/2, y+(h-5)/2, title, 15, BG if primary else WHITE,
-                          True, "center")
+        face = self.keycap(x, y, w, h, gold=primary)
+        label = self.text(x+w/2, y+(h-5)/2, title, 15, INK, True, "center")
         self.register_key(x, y, w, h, face, action)
         return label
 
     def header(self, title):
-        self.text(28, 35, title, 25, WHITE, True)
-        self.timer_label = self.text(570, 34, "", 13, PLUM, True, "e")
-        color = LIME if self.connected == "Mac 已连接" else PLUM
-        self.round_rect(588, 18, 113, 32, 15, "#191b26", "#494c5e")
-        self.connection_halo = self.canvas.create_oval(
-            600, 29, 610, 39, fill="#334b44" if color == LIME else "#554873", outline="")
-        self.connection_dot = self.canvas.create_oval(602, 31, 608, 37, fill=color, outline="")
-        self.connection_label = self.text(617, 34, self.connected, 11, MUTED)
-        self.button(712, 17, 62, 37, "退出", self.root.destroy)
-
-    def home(self, notice=""):
-        self.clear(home=True)
-        self.state = "home"
         for i, height in enumerate((11, 23, 34, 18, 10)):
             x = 25 + i*7
             self.round_rect(x, 37-height/2, 4, height, 2, INK)
-        self.text(70, 37, "语音面板", 22, INK, True)
-        self.canvas.create_text(215, 37, text=notice, width=300, fill=INK,
-                                font=(FONT, -16), anchor="w")
+        self.text(70, 37, title, 22, INK, True)
+        self.timer_label = self.text(505, 37, "", 13, INK, True, "e")
         self.connection_halo = self.canvas.create_oval(532, 28, 550, 46, outline="")
         self.connection_dot = self.canvas.create_oval(536, 32, 546, 42, outline="")
         self.connection_label = self.text(558, 37, self.connected, 13, INK)
         self.refresh_connection()
+        face = self.keycap(674, 12, 104, 50, radius=15, depth=4)
+        self.canvas.create_image(698, 35, image=self.icons["exit"])
+        self.text(739, 35, "退出", 15, INK, True, "center")
+        self.register_key(674, 12, 104, 50, face, self.root.destroy)
+
+    def home(self, notice=""):
+        self.clear()
+        self.state = "home"
+        self.header("语音面板")
+        self.canvas.create_text(215, 37, text=notice, width=300, fill=INK,
+                                font=(FONT, -16), anchor="w")
         buttons = {
-            "exit": ("退出", self.root.destroy),
             "mic": ("按住说话", "record"),
             "camera": ("拍照传图", self.show_camera),
             "plus": ("新对话", self.open_new_chat),
@@ -540,13 +494,14 @@ class Panel:
         }
         for name, x, y, w, h in HOME_KEYS:
             title, action = buttons[name]
-            face = self.canvas.create_image(x, y, image=self.home_keys[name], anchor="nw")
             if name == "mic":
+                face = self.keycap(x, y, w, h, radius=24, depth=8, gold=True)
+                self.canvas.create_image(x+w/2, y+109, image=self.icons[name])
                 self.text(x+w/2, y+196, title, 26, INK, True, "center")
                 self.text(x+w/2, y+235, "松手核对文字", 13, "#70411c", anchor="center")
-            elif name == "exit":
-                self.text(x+65, y+23, title, 15, INK, True, "center")
             else:
+                face = self.keycap(x, y, w, h, radius=19, depth=6)
+                self.canvas.create_image(x+w/2, y+44, image=self.icons[name])
                 self.text(x+w/2, y+98, title, 19, INK, True, "center")
             self.register_key(x, y, w, h, face, action)
         if self.started is not None or self.elapsed:
@@ -561,10 +516,7 @@ class Panel:
 
     def refresh_connection(self):
         online = self.connected == "Mac 已连接"
-        if self.state in ("home", "opening_chat"):
-            halo, dot = ("#abe0d0", "#087758") if online else ("#f4d5b0", "#a34b21")
-        else:
-            halo, dot = ("#334b44", LIME) if online else ("#554873", PLUM)
+        halo, dot = ("#abe0d0", "#087758") if online else ("#f4d5b0", "#a34b21")
         self.canvas.itemconfigure(self.connection_label, text=self.connected)
         self.canvas.itemconfigure(self.connection_dot, fill=dot)
         self.canvas.itemconfigure(self.connection_halo, fill=halo)
@@ -573,18 +525,20 @@ class Panel:
         self.clear()
         self.state = "timer"
         self.header("计时器")
-        self.round_rect(26, 70, 360, 337, 24, "#171525", "#4d4463")
-        for x, y, r in ((64, 116, 2), (97, 99, 1), (310, 368, 2), (346, 341, 1),
-                        (61, 349, 1), (350, 122, 2), (72, 167, 1), (330, 101, 1)):
-            self.canvas.create_oval(x-r, y-r, x+r, y+r, fill="#efd6dc", outline="")
-        self.canvas.create_oval(64, 96, 348, 380, outline="#423957", width=6)
-        self.orbit = self.canvas.create_arc(64, 96, 348, 380, start=90, extent=0,
-                                            outline="#f4bdcf", style="arc", width=6)
-        self.canvas.create_oval(190, 132, 222, 164, fill="#ffe7c8", outline="")
-        self.canvas.create_oval(200, 126, 228, 156, fill="#171525", outline="")
-        self.timer_status = self.text(206, 190, "", 14, PLUM, True, "center")
-        self.digits = self.canvas.create_text(206, 241, fill=WHITE, font=("DejaVu Sans Mono", -46, "bold"))
-        self.text(206, 293, "此刻，只做一件事", 13, "#e8c1d6", anchor="center")
+        self.card(22, 78, 365, 326, 26)
+        self.canvas.create_oval(62, 98, 348, 384, outline="#dce7e8", width=9)
+        self.orbit = self.canvas.create_arc(62, 98, 348, 384, start=90, extent=0,
+                                            outline=ORANGE, style="arc", width=9)
+        for i in range(60):
+            angle = math.pi*i/30
+            dx, dy = math.cos(angle), math.sin(angle)
+            length = 9 if i % 5 == 0 else 3
+            self.line((205+132*dx, 241+132*dy, 205+(132-length)*dx, 241+(132-length)*dy),
+                      MUTED if length == 9 else BORDER, 2)
+        self.canvas.create_image(205, 157, image=self.icons["timer"])
+        self.timer_status = self.text(205, 203, "", 14, MUTED, True, "center")
+        self.digits = self.canvas.create_text(205, 248, fill=INK, font=("DejaVu Sans Mono", -44, "bold"))
+        self.text(205, 305, "此刻，只做一件事", 13, MUTED, anchor="center")
         self.button(406, 76, 178, 56, "倒计时", lambda: self.configure_timer(True), self.countdown)
         self.button(596, 76, 178, 56, "正计时", lambda: self.configure_timer(False), not self.countdown)
         if self.countdown:
@@ -593,7 +547,7 @@ class Panel:
                 self.button(x, 191, 178, 58, f"{minutes} 分钟",
                             lambda m=minutes: self.configure_timer(True, m), self.minutes == minutes)
         else:
-            self.text(590, 201, "从零开始，记录专注时间", 16, PLUM, anchor="center")
+            self.text(590, 201, "从零开始，记录专注时间", 16, INK, anchor="center")
         self.timer_tip = self.text(590, 279, "返回首页后仍会继续计时", 12, MUTED, anchor="center")
         label = "继续" if self.elapsed else "开始"
         if self.started is not None:
@@ -685,23 +639,25 @@ class Panel:
         pages = max(1, (total+3)//4)
         self.plan_page = min(page, pages-1)
         self.text(29, 80, self.plan_day, 14, MUTED, True)
-        self.round_rect(194, 75, 424, 10, 5, BORDER)
+        self.round_rect(194, 75, 424, 10, 5, CARD)
         if done:
-            self.round_rect(194, 75, max(10, 424*done/total), 10, 5, LIME)
-        self.text(773, 80, f"完成 {done} / {total}", 14, LIME, True, "e")
+            self.round_rect(194, 75, max(10, 424*done/total), 10, 5, TEAL)
+        self.text(773, 80, f"完成 {done} / {total}", 14, TEAL, True, "e")
         if not tasks:
-            self.text(400, 202, "今天还没有计划", 21, WHITE, True, "center")
-            self.text(400, 249, "在 Mac 上告诉 Codex「把这些事加入今天的清单」", 14, MUTED, anchor="center")
+            self.card(22, 109, 756, 237)
+            self.canvas.create_image(400, 173, image=self.icons["plan"])
+            self.text(400, 233, "今天还没有计划", 21, INK, True, "center")
+            self.text(400, 276, "在 Mac 上告诉 Codex「把这些事加入今天的清单」", 14, MUTED, anchor="center")
         start = self.plan_page*4
         for i, (task_id, title, checked) in enumerate(tasks[start:start+4]):
             y = 103+i*64
-            face = self.round_rect(26, y, 748, 58, 13, "#20312f" if checked else CARD, BORDER)
-            self.round_rect(47, y+16, 26, 26, 7, LIME if checked else "", LIME if checked else MUTED)
+            face = self.card(26, y, 748, 56, 14, "#ddf4e9" if checked else CARD)
+            self.round_rect(47, y+15, 26, 26, 7, TEAL if checked else "", TEAL if checked else MUTED)
             if checked:
-                self.line((53, y+29, 58, y+34, 67, y+24), BG, 3)
+                self.line((53, y+28, 58, y+33, 67, y+23), "white", 3)
             if len(title) > 31:
                 title = title[:30] + "\n" + title[30:]
-            self.canvas.create_text(92, y+29, text=title, fill=MUTED if checked else WHITE,
+            self.canvas.create_text(92, y+28, text=title, fill=MUTED if checked else INK,
                                     font=(FONT, -21, "overstrike" if checked else "normal"),
                                     anchor="w", width=660)
             self.register_key(26, y, 748, 58, face, lambda t=task_id: self.toggle_task(t))
@@ -709,6 +665,7 @@ class Panel:
         if self.plan_page:
             self.button(452, 366, 110, 46, "上一页", lambda: self.show_plan(self.plan_page-1))
         if pages > 1:
+            self.round_rect(570, 371, 85, 34, 15, CARD)
             self.text(612, 387, f"{self.plan_page+1} / {pages}", 13, MUTED, anchor="center")
         if self.plan_page+1 < pages:
             self.button(664, 366, 110, 46, "下一页", lambda: self.show_plan(self.plan_page+1))
@@ -724,27 +681,29 @@ class Panel:
         self.header(title)
         self.action_row = min(354, self.canvas.winfo_height() - 66)
         card_bottom = self.action_row - 36
-        self.round_rect(26, 79, 748, card_bottom - 73, 20, "#2a2c3a")
-        self.round_rect(26, 75, 748, card_bottom - 75, 20, CARD, "#10111a")
-        self.line((48, 77, 751, 77), "#10111a")
-        self.line((48, card_bottom, 751, card_bottom), BORDER)
-        self.editor_label = self.text(50, 111, detail, 13, PLUM, True)
-        self.clock = self.text(742, 111, "", 12, MUTED, anchor="e")
-        self.draft = tk.Text(self.canvas, bg=CARD, fg=WHITE, relief="flat",
+        self.card(26, 78, 748, card_bottom-78)
+        recording = self.state == "recording"
+        self.round_rect(49, 100, 12, 12, 6, ORANGE if recording else TEAL)
+        self.editor_label = self.text(74, 106, detail, 13, MUTED, True)
+        self.clock = self.text(746, 106, "", 14, INK, True, "e")
+        self.line((50, 131, 748, 131), "#dce7e8", 1)
+        self.draft = tk.Text(self.canvas, bg=CARD, fg=INK, relief="flat",
                              borderwidth=0, highlightthickness=0, wrap="word", font=(FONT, 21),
-                             insertbackground=WHITE, selectbackground="#4e4277", padx=0, pady=6)
+                             insertbackground=INK, selectbackground=GOLD, selectforeground=INK,
+                             padx=0, pady=6)
         self.draft.insert("1.0", text)
         self.draft.bind("<ButtonPress-1>", lambda _: "break" if self.dismiss_menu() else None)
         self.canvas.create_window(50, 138, anchor="nw", width=700,
-                                  height=card_bottom-166, window=self.draft)
-        self.meter = [
-            self.round_rect(52+i*12, card_bottom-17, 5, 4, 2, "#666375") for i in range(15)
-        ]
-        self.feedback = self.text(26, self.action_row-18, "", 12, MUTED)
+                                  height=card_bottom-(189 if recording else 150), window=self.draft)
         if self.state == "review":
+            self.feedback = self.text(26, self.action_row-16, "", 12, MUTED)
             self.editor_buttons()
         else:
-            self.text(26, self.action_row+22, "松开手指后完成转写", 15, MUTED)
+            self.meter = [
+                self.round_rect(51+i*12, card_bottom-25-height/2, 6, height, 3, BORDER)
+                for i, height in enumerate((8, 14, 23, 15, 27, 32, 18, 24, 12, 28, 20, 10, 17, 12, 7))
+            ]
+            self.record_hint = self.text(747, card_bottom-25, "松开手指后完成转写", 13, MUTED, anchor="e")
         if animated:
             self.canvas.addtag_withtag("enter", "!backdrop")
             self.canvas.move("enter", 36, 0)
@@ -807,7 +766,7 @@ class Panel:
         if self.prefix and not self.prefix.endswith("\n"):
             self.prefix += "\n"
         self.state = "recording"
-        self.editor("正在听", self.prefix, "正在听，文字会逐段出现", animated=True)
+        self.editor("正在听", self.prefix, "实时转写", animated=True)
         self.draft.configure(state="disabled")
         self.canvas.grab_set()
 
@@ -815,7 +774,8 @@ class Panel:
         self.canvas.grab_release()
         self.capture.stop()
         self.state = "finalizing"
-        self.canvas.itemconfigure(self.editor_label, text="正在生成最终稿…")
+        self.canvas.itemconfigure(self.editor_label, text="正在转写…")
+        self.canvas.itemconfigure(self.record_hint, text="已停止录音")
 
     def back(self):
         self.stop_camera()
@@ -832,19 +792,25 @@ class Panel:
         self.header("拍照传图")
         self.action_row = min(350, self.canvas.winfo_height()-66)
         bottom = self.action_row-12
-        self.round_rect(26, 75, 209, bottom-75, 20, CARD, BORDER)
-        self.round_rect(247, 75, 527, bottom-75, 20, "#10121b", BORDER)
-        self.text(47, 106, "摄像头", 15, PLUM, True)
-        self.photo_feedback = self.text(130, 182, "点击下方打开实时取景", 13, WHITE, True, "center")
-        self.photo_placeholder = self.text(510, (75+bottom)/2, "摄像头未开启", 18, MUTED, False, "center")
-        self.photo_area = (510, (75+bottom)/2, 505, bottom-91)
+        self.card(26, 78, 209, bottom-78)
+        self.card(247, 78, 527, bottom-78, color="#f4f9fa")
+        self.text(130, 112, "摄像头", 16, INK, True, "center")
+        self.photo_feedback = self.text(130, 189, "", 13, MUTED, True, "center")
+        self.photo_status("点击「开始拍照」\n打开实时取景")
+        mid = (78+bottom)/2
+        for x, dx in ((271, 1), (750, -1)):
+            for y, dy in ((102, 1), (bottom-24, -1)):
+                self.line((x+20*dx, y, x, y, x, y+20*dy), "#82a6b4", 3)
+        self.camera_icon = self.canvas.create_image(510, mid-24, image=self.icons["camera"])
+        self.photo_placeholder = self.text(510, mid+35, "摄像头未开启", 15, MUTED, False, "center")
+        self.photo_area = (510, mid, 505, bottom-94)
         self.photo_image = self.canvas.create_image(*self.photo_area[:2])
         self.camera_button = self.button(47, bottom-72, 167, 51, "开始拍照",
                                          self.begin_photo, primary=True)
         self.button(26, self.action_row, 96, 54, "返回", self.back)
         self.destination_label = self.button(134, self.action_row, 220, 54,
                                              self.destination_title(), self.choose_destination)
-        self.send_label = self.button(539, self.action_row, 235, 54, "传输图片", self.send_photo)
+        self.send_label = self.button(539, self.action_row, 235, 54, "传输图片", self.send_photo, primary=True)
 
     def begin_photo(self):
         if self.state != "photo" or self.photo_deadline is not None or self.action is not None:
@@ -867,6 +833,7 @@ class Panel:
             return
         self.photo = None
         self.photo_frame_seen = None
+        self.canvas.itemconfigure(self.camera_icon, state="normal")
         self.canvas.itemconfigure(self.photo_placeholder, state="normal", text="等待实时画面")
         self.canvas.itemconfigure(self.photo_image, image="")
         self.photo_preview = None
@@ -884,7 +851,7 @@ class Panel:
 
     def show_countdown(self):
         self.canvas.itemconfigure(self.photo_feedback, text=str(self.photo_seconds),
-                                  font=(FONT, 38, "bold"))
+                                  font=(FONT, 38, "bold"), fill=ORANGE)
         self.canvas.itemconfigure(self.camera_button, text="拍摄中…")
 
     def update_camera(self):
@@ -921,10 +888,10 @@ class Panel:
             self.photo_frame_seen = latest[0]
             if first:
                 self.canvas.itemconfigure(self.camera_button, text="拍照")
-                self.photo_status("实时取景。点「拍照」后倒计时 3 秒。")
+                self.photo_status("实时取景中\n点「拍照」后\n倒计时 3 秒")
 
     def photo_status(self, value):
-        self.canvas.itemconfigure(self.photo_feedback, text=value, width=175,
+        self.canvas.itemconfigure(self.photo_feedback, text=value, width=175, justify="center", fill=MUTED,
                                   font=(FONT, 13, "bold"))
 
     def display_photo(self, jpeg):
@@ -935,13 +902,14 @@ class Panel:
             photo.convert("RGB").save(pixels, "PPM")
             self.photo_preview = tk.PhotoImage(master=self.root, data=pixels.getvalue(), format="PPM")
         self.canvas.itemconfigure(self.photo_image, image=self.photo_preview)
+        self.canvas.itemconfigure(self.camera_icon, state="hidden")
         self.canvas.itemconfigure(self.photo_placeholder, state="hidden")
 
     def show_photo(self, jpeg):
         self.canvas.itemconfigure(self.camera_button, text="重新取景")
         self.display_photo(jpeg)
         self.photo = jpeg
-        self.photo_status("已拍照。可以重新取景或传输。")
+        self.photo_status("已拍照\n可重新取景或传输")
 
     def send_photo(self):
         if self.state != "photo" or self.camera is not None or self.action is not None:
@@ -997,9 +965,9 @@ class Panel:
         height = min(52, (self.action_row-12)//len(options))
         for i, (target, label) in enumerate(options):
             button = tk.Button(menu, text=label, relief="flat", borderwidth=0,
-                               bg=PLUM if target == selected else CARD,
-                               fg=BG if target == selected else WHITE, highlightthickness=0,
-                               activebackground=LIME, activeforeground=BG, font=(FONT, 15),
+                               bg=GOLD if target == selected else CARD,
+                               fg=INK, highlightthickness=0,
+                               activebackground="#ffe6a6", activeforeground=INK, font=(FONT, 15),
                                command=lambda chosen=target: self.set_destination(chosen))
             button.place(x=0, y=i*height, width=236, height=height-1)
         menu.place(x=134 if self.state == "photo" else 393, y=self.action_row-4,
@@ -1106,7 +1074,7 @@ class Panel:
             self.canvas.itemconfigure(self.clock, text=f"00:{seconds:02}")
             level = self.capture.level()
             for i, item in enumerate(self.meter):
-                self.canvas.itemconfigure(item, fill=LIME if i < level*15 else "#666375")
+                self.canvas.itemconfigure(item, fill=ORANGE if i < level*15 else BORDER)
         self.root.after(75, self.poll)
 
     def cleanup(self):
