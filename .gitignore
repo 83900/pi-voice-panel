@@ -3,4 +3,5 @@ __pycache__/
 .DS_Store
 *.log
 bridge.key
+plans.sqlite3*
 .env

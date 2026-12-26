@@ -34,6 +34,23 @@ chmod +x "$desktop/树莓派语音面板.desktop"
 
 用树莓派系统默认麦克风。若从树莓派终端手动启动面板，可用 `arecord -L` 查设备名，再用 `PI_VOICE_AUDIO_DEVICE=设备名 python3 ~/.local/share/pi-voice-panel/pi_panel.py` 指定录音设备。
 
+## 触屏操作
+
+- 在文字或照片页选择传输对象时，点菜单外任意位置即可收起。这次点击不会触发下方按钮。
+- 「月下计时」默认倒计时 30 分钟，可切到 40 分钟或从零开始正计时。支持暂停、继续、重置。返回首页仍会计时，关闭面板会结束计时。运行或暂停期间先重置再换模式。
+- 「每日清单」按树莓派本地日期显示。点整行勾选或撤销，每页四项。清单和进度存在树莓派的 `~/.local/share/pi-voice-panel/plans.sqlite3` 中，离线可用。
+
+在 Mac 上通过 SSH 给今天追加任务，可让有 SSH 权限的 Codex 运行以下命令。替换 SSH 目标和计划内容，每行一项，最长 54 个字。相同日期和内容的任务不会重复添加，也不会重置完成状态。
+
+```sh
+ssh pi@raspberrypi.local 'python3 ~/.local/share/pi-voice-panel/pi_panel.py --add-plan' <<'PLAN'
+整理实验笔记
+午后散步 20 分钟
+PLAN
+```
+
+给指定日期写计划时，在 `--add-plan` 后加上 `YYYY-MM-DD` 格式的日期。面板打开时清单会自动刷新，跨日后显示新一天的计划。写入计划不依赖 Mac 桥接。
+
 ## 数据怎么走
 
 ```text

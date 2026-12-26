@@ -1,5 +1,7 @@
 """Full-screen push-to-talk panel for the Pi's USB audio and local Whisper."""
 import fcntl
+from contextlib import closing
+from datetime import date
 from io import BytesIO
 import json
 import math
@@ -7,8 +9,10 @@ import os
 from pathlib import Path
 import queue
 import signal
+import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -35,14 +39,6 @@ SHORTCUT_CAPS = (
 )
 UTILITY_CAP = ("#414452", "#2b2d3b", "#14151e")
 SEND_CAP = ("#ebffcb", "#b6e47a", "#6b8b45")
-SHORTCUTS = (
-    ("新对话", "打开空白 Codex 对话", "plus", None),
-    ("拍照传图", "拍照后选择接收位置", "camera", None),
-    ("排查报错", "定位原因和验证方法", "code",
-     "请帮我排查下面的错误。先梳理可能原因和验证步骤，等我确认后再修改。\n\n报错或异常现象："),
-    ("重构代码", "保留行为，改善结构", "edit",
-     "请为下面的代码拟一份最小重构方案。保留现有行为，说明风险和验证方式，等我确认后再修改。\n\n目标文件或模块："),
-)
 DRAFT_STATUS = {
     "new_draft": "已请 Mac 打开 Codex 新对话。",
     "not_running": "已复制到 Mac。请打开所选应用，再试一次。",
@@ -54,6 +50,24 @@ DRAFT_STATUS = {
     "unavailable": "Mac 未找到可打开草稿的 Codex，请打开后重试。",
 }
 
+
+
+def open_plans():
+    db = sqlite3.connect(INSTALL / "plans.sqlite3", timeout=1)
+    db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY, day TEXT, title TEXT, done INTEGER DEFAULT 0,
+        UNIQUE(day, title))""")
+    return db
+
+
+def add_plan(day, lines):
+    titles = [line.strip() for line in lines if line.strip()]
+    if not titles or any(len(title) > 54 for title in titles):
+        raise ValueError("请每行写一项计划，每项 1 至 54 个字。")
+    with closing(open_plans()) as db, db:
+        db.executemany("INSERT OR IGNORE INTO tasks(day, title) VALUES (?, ?)",
+                       [(day, title) for title in titles])
+        return db.total_changes
 
 
 def mac_request(path, payload=None):
@@ -285,6 +299,13 @@ class Panel:
         self.target = "codex"
         self.targets = {"codex": "Codex"}
         self.destination_menu = None
+        self.countdown = True
+        self.minutes = 30
+        self.elapsed = 0
+        self.started = None
+        self.finished = False
+        self.plan_db = open_plans()
+        self.plan_page = 0
         self.photo = None
         self.photo_preview = None
         self.camera = None
@@ -299,10 +320,11 @@ class Panel:
         root.after(180, lambda: root.attributes("-fullscreen", True))
         self.canvas.bind("<ButtonPress-1>", self.press)
         root.bind("<ButtonRelease-1>", self.release)
-        root.bind("<Escape>", lambda _event: self.back())
+        root.bind("<Escape>", lambda _event: self.dismiss_menu() or self.back())
         root.protocol("WM_DELETE_WINDOW", root.destroy)
         self.home()
         self.check_connection()
+        self.tick()
         root.after(75, self.poll)
 
     def check_connection(self):
@@ -336,14 +358,17 @@ class Panel:
             self.round_rect(x+1, y+5, 24, 17, 4, "", color)
             self.round_rect(x+8, y+2, 10, 4, 2, color)
             self.canvas.create_oval(x+9, y+9, x+17, y+17, outline=color, width=2)
-        elif name == "edit":
-            self.line((x+2, y+23, x+9, y+21, x+24, y+6, x+19, y+1, x+4, y+16, x+2, y+23), color)
-        else:
-            self.line((x+7, y+5, x+1, y+12, x+7, y+19), color)
-            self.line((x+18, y+5, x+24, y+12, x+18, y+19), color)
-            self.line((x+15, y+3, x+10, y+21), color)
+        elif name == "timer":
+            self.canvas.create_oval(x+3, y+5, x+23, y+25, outline=color, width=2)
+            self.line((x+10, y+1, x+16, y+1), color)
+            self.line((x+13, y+10, x+13, y+15, x+17, y+17), color)
+        elif name == "plan":
+            for dy in (5, 17):
+                self.line((x+1, y+dy, x+4, y+dy+3, x+9, y+dy-3), color)
+                self.line((x+13, y+dy, x+24, y+dy), color)
 
     def clear(self):
+        self.dismiss_menu()
         if self.draft is not None:
             self.draft.destroy()
             self.draft = None
@@ -382,6 +407,7 @@ class Panel:
 
     def header(self, title):
         self.text(28, 35, title, 25, WHITE, True)
+        self.timer_label = self.text(570, 34, "", 13, PLUM, True, "e")
         color = LIME if self.connected == "Mac 已连接" else PLUM
         self.round_rect(588, 18, 113, 32, 15, "#191b26", "#494c5e")
         self.connection_halo = self.canvas.create_oval(
@@ -408,7 +434,13 @@ class Panel:
         self.text(x+24, y+211, "按住说话", 26, "#251f42", True)
         self.text(x+24, y+248, "松手后检查文字", 14, "#322851")
         self.register_key(x, y, w, h, face, "record")
-        for i, (title, detail, icon, prompt) in enumerate(SHORTCUTS):
+        shortcuts = (
+            ("新对话", "打开空白 Codex 对话", "plus", self.open_new_chat),
+            ("拍照传图", "拍照后选择接收位置", "camera", self.show_camera),
+            ("月下计时", "正计时  ·  30 / 40 分钟", "timer", self.show_timer),
+            ("每日清单", "查看计划，勾选完成", "plan", self.show_plan),
+        )
+        for i, (title, detail, icon, action) in enumerate(shortcuts):
             cx, cy = 293 + (i % 2)*245, 72 + (i // 2)*158
             palette = SHORTCUT_CAPS[i]
             face = self.keycap(cx, cy, 233, 146, 18, 9, palette)
@@ -416,14 +448,153 @@ class Panel:
             self.icon(icon, cx+27, cy+25, "#29243b")
             self.text(cx+18, cy+83, title, 20, "#201e32", True)
             self.text(cx+18, cy+113, detail, 12, "#28263b")
-            if icon == "camera":
-                action = self.show_camera
-            elif prompt is None:
-                action = self.open_new_chat
-            else:
-                action = lambda t=title, p=prompt: self.shortcut(t, p)
             self.register_key(cx, cy, 233, 146, face, action)
         self.text(29, 404, notice or "本地中文转写  ·  选择要接收草稿的 Mac 应用", 12, MUTED)
+
+    def show_timer(self):
+        self.clear()
+        self.state = "timer"
+        self.header("月下计时")
+        self.round_rect(26, 70, 360, 337, 24, "#171525", "#4d4463")
+        for x, y, r in ((64, 116, 2), (97, 99, 1), (310, 368, 2), (346, 341, 1),
+                        (61, 349, 1), (350, 122, 2), (72, 167, 1), (330, 101, 1)):
+            self.canvas.create_oval(x-r, y-r, x+r, y+r, fill="#efd6dc", outline="")
+        self.canvas.create_oval(64, 96, 348, 380, outline="#423957", width=6)
+        self.orbit = self.canvas.create_arc(64, 96, 348, 380, start=90, extent=0,
+                                            outline="#f4bdcf", style="arc", width=6)
+        self.canvas.create_oval(190, 132, 222, 164, fill="#ffe7c8", outline="")
+        self.canvas.create_oval(200, 126, 228, 156, fill="#171525", outline="")
+        self.timer_status = self.text(206, 190, "", 14, PLUM, True, "center")
+        self.digits = self.canvas.create_text(206, 241, fill=WHITE, font=("DejaVu Sans Mono", -46, "bold"))
+        self.text(206, 293, "此刻，只做一件事", 13, "#e8c1d6", anchor="center")
+        self.button(406, 76, 178, 56, "倒计时", lambda: self.configure_timer(True), self.countdown)
+        self.button(596, 76, 178, 56, "正计时", lambda: self.configure_timer(False), not self.countdown)
+        if self.countdown:
+            self.text(407, 166, "专注时长", 13, MUTED, True)
+            for x, minutes in ((406, 30), (596, 40)):
+                self.button(x, 191, 178, 58, f"{minutes} 分钟",
+                            lambda m=minutes: self.configure_timer(True, m), self.minutes == minutes)
+        else:
+            self.text(590, 201, "从零开始，记录专注时间", 16, PLUM, anchor="center")
+        self.timer_tip = self.text(590, 279, "返回首页后仍会继续计时", 12, MUTED, anchor="center")
+        label = "继续" if self.elapsed else "开始"
+        if self.started is not None:
+            label = "暂停"
+        if self.finished:
+            label = "再来一次"
+        self.timer_button = self.button(406, 304, 368, 53, label, self.toggle_timer, True)
+        self.button(406, 368, 178, 44, "返回", self.back)
+        self.button(596, 368, 178, 44, "重置", self.reset_timer)
+        self.update_timer()
+
+    def configure_timer(self, countdown, minutes=None):
+        if self.started is not None or (self.elapsed and not self.finished):
+            self.canvas.itemconfigure(self.timer_tip, text="请先重置，再切换模式或时长")
+            return
+        self.countdown = countdown
+        if minutes:
+            self.minutes = minutes
+        self.reset_timer()
+
+    def reset_timer(self):
+        self.started = None
+        self.elapsed = 0
+        self.finished = False
+        self.show_timer()
+
+    def toggle_timer(self):
+        if self.started is None:
+            if self.finished:
+                self.elapsed = 0
+                self.finished = False
+            self.started = time.monotonic()
+        else:
+            self.elapsed += time.monotonic() - self.started
+            self.started = None
+        self.show_timer()
+
+    def update_timer(self):
+        elapsed = self.elapsed
+        if self.started is not None:
+            elapsed += time.monotonic() - self.started
+        duration = self.minutes * 60
+        if self.countdown and elapsed >= duration and not self.finished:
+            self.elapsed, self.started, self.finished = duration, None, True
+            self.root.bell()
+            if self.state == "timer":
+                self.canvas.itemconfigure(self.timer_button, text="再来一次")
+                self.canvas.itemconfigure(self.timer_tip, text="休息一下吧")
+        seconds = max(0, duration-int(elapsed)) if self.countdown else int(elapsed)
+        digits = f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}"
+        status = "倒计时" if self.countdown else "正计时"
+        if self.finished:
+            status = "专注完成"
+        elif self.started is None and self.elapsed:
+            status = "已暂停"
+        if self.state == "timer":
+            fraction = max(0, 1-elapsed/duration) if self.countdown else elapsed % 60 / 60
+            self.canvas.itemconfigure(self.orbit, extent=-359.99*fraction)
+            self.canvas.itemconfigure(self.timer_status, text=status)
+            self.canvas.itemconfigure(self.digits, text=digits)
+        elif self.started is not None or self.elapsed:
+            self.canvas.itemconfigure(self.timer_label, text=status if self.finished else f"{status}  {digits}")
+
+    def tick(self):
+        if self.started is not None or self.elapsed:
+            self.update_timer()
+        if self.state == "plan":
+            if self.plan_day != date.today().isoformat():
+                self.show_plan()
+            elif self.plan_version != self.plan_db.execute("PRAGMA data_version").fetchone():
+                self.show_plan(self.plan_page)
+        self.root.after(250, self.tick)
+
+    def show_plan(self, page=0):
+        self.clear()
+        self.state = "plan"
+        self.header("每日清单")
+        self.plan_day = date.today().isoformat()
+        self.plan_version = self.plan_db.execute("PRAGMA data_version").fetchone()
+        tasks = self.plan_db.execute("SELECT id, title, done FROM tasks WHERE day=? ORDER BY id",
+                                     (self.plan_day,)).fetchall()
+        total = len(tasks)
+        done = sum(row[2] for row in tasks)
+        pages = max(1, (total+3)//4)
+        self.plan_page = min(page, pages-1)
+        self.text(29, 80, self.plan_day, 14, MUTED, True)
+        self.round_rect(194, 75, 424, 10, 5, BORDER)
+        if done:
+            self.round_rect(194, 75, max(10, 424*done/total), 10, 5, LIME)
+        self.text(773, 80, f"完成 {done} / {total}", 14, LIME, True, "e")
+        if not tasks:
+            self.text(400, 202, "今天还没有计划", 21, WHITE, True, "center")
+            self.text(400, 249, "在 Mac 上告诉 Codex「把这些事加入今天的清单」", 14, MUTED, anchor="center")
+        start = self.plan_page*4
+        for i, (task_id, title, checked) in enumerate(tasks[start:start+4]):
+            y = 103+i*64
+            face = self.round_rect(26, y, 748, 58, 13, "#20312f" if checked else CARD, BORDER)
+            self.round_rect(47, y+16, 26, 26, 7, LIME if checked else "", LIME if checked else MUTED)
+            if checked:
+                self.line((53, y+29, 58, y+34, 67, y+24), BG, 3)
+            if len(title) > 31:
+                title = title[:30] + "\n" + title[30:]
+            self.canvas.create_text(92, y+29, text=title, fill=MUTED if checked else WHITE,
+                                    font=(FONT, -21, "overstrike" if checked else "normal"),
+                                    anchor="w", width=660)
+            self.register_key(26, y, 748, 58, face, lambda t=task_id: self.toggle_task(t))
+        self.button(26, 366, 114, 46, "返回", self.back)
+        if self.plan_page:
+            self.button(452, 366, 110, 46, "上一页", lambda: self.show_plan(self.plan_page-1))
+        if pages > 1:
+            self.text(612, 387, f"{self.plan_page+1} / {pages}", 13, MUTED, anchor="center")
+        if self.plan_page+1 < pages:
+            self.button(664, 366, 110, 46, "下一页", lambda: self.show_plan(self.plan_page+1))
+
+    def toggle_task(self, task_id):
+        with self.plan_db:
+            self.plan_db.execute("UPDATE tasks SET done=1-done WHERE id=? AND day=?",
+                                 (task_id, date.today().isoformat()))
+        self.show_plan(self.plan_page)
 
     def editor(self, title, text="", detail="", animated=False):
         self.clear()
@@ -440,6 +611,7 @@ class Panel:
                              borderwidth=0, highlightthickness=0, wrap="word", font=(FONT, 21),
                              insertbackground=WHITE, selectbackground="#4e4277", padx=0, pady=6)
         self.draft.insert("1.0", text)
+        self.draft.bind("<ButtonPress-1>", lambda _: "break" if self.dismiss_menu() else None)
         self.canvas.create_window(50, 138, anchor="nw", width=700,
                                   height=card_bottom-166, window=self.draft)
         self.meter = [
@@ -472,6 +644,8 @@ class Panel:
 
 
     def press(self, event):
+        if self.dismiss_menu():
+            return
         for x, y, right, bottom, action in self.hits:
             if x <= event.x <= right and y <= event.y <= bottom:
                 if self.state == "opening_chat" and action != self.root.destroy:
@@ -662,10 +836,6 @@ class Panel:
         self.state = "opening_chat"
         self.deliver("", "new")
 
-    def shortcut(self, name, prompt):
-        self.state = "review"
-        self.editor(name, prompt, "快捷提示词 · 可以修改后发送", animated=True)
-
     def add_voice(self):
         if self.state == "review":
             self.begin(append=True)
@@ -682,13 +852,18 @@ class Panel:
             return "在 Codex 新对话中填好草稿。"
         return "草稿将粘贴到所选应用的当前光标。"
 
+    def dismiss_menu(self):
+        if self.destination_menu is None:
+            return False
+        self.destination_menu.destroy()
+        self.destination_menu = None
+        return True
+
     def choose_destination(self):
         if self.state not in ("review", "photo"):
             return
-        if self.destination_menu is not None:
-            self.destination_menu.destroy()
-        menu = self.destination_menu = tk.Menu(self.root, tearoff=False, bg=CARD, fg=WHITE,
-                       activebackground="#55506a", activeforeground=WHITE, font=(FONT, 16))
+        self.dismiss_menu()
+        menu = self.destination_menu = tk.Frame(self.canvas, bg=BORDER, padx=2, pady=2)
         if self.state == "photo":
             selected = self.photo_target
             options = [("downloads", "Mac 下载文件夹"), *self.targets.items()]
@@ -696,18 +871,20 @@ class Panel:
             selected = self.target
             options = [("codex", "Codex · 当前对话"), ("new", "Codex · 新对话")]
             options.extend((target, label) for target, label in self.targets.items() if target != "codex")
-        for target, label in options:
-            menu.add_command(label=("✓ " if target == selected else "    ") + label,
-                             command=lambda chosen=target: self.set_destination(chosen))
-        menu.update_idletasks()
-        try:
-            x = 134 if self.state == "photo" else 393
-            menu.tk_popup(self.canvas.winfo_rootx()+x,
-                          max(0, self.canvas.winfo_rooty()+self.action_row-menu.winfo_reqheight()-4))
-        finally:
-            menu.grab_release()
+        height = min(52, (self.action_row-12)//len(options))
+        for i, (target, label) in enumerate(options):
+            button = tk.Button(menu, text=label, relief="flat", borderwidth=0,
+                               bg=PLUM if target == selected else CARD,
+                               fg=BG if target == selected else WHITE, highlightthickness=0,
+                               activebackground=LIME, activeforeground=BG, font=(FONT, 15),
+                               command=lambda chosen=target: self.set_destination(chosen))
+            button.place(x=0, y=i*height, width=236, height=height-1)
+        menu.place(x=134 if self.state == "photo" else 393, y=self.action_row-4,
+                   anchor="sw", width=240, height=len(options)*height+4)
+        menu.lift()
 
     def set_destination(self, target):
+        self.dismiss_menu()
         if self.state == "photo":
             self.photo_target = target
             self.canvas.itemconfigure(self.destination_label, text=self.destination_title())
@@ -812,12 +989,21 @@ class Panel:
         self.root.after(75, self.poll)
 
     def cleanup(self):
+        self.plan_db.close()
         self.stop_camera()
         if self.capture:
             self.capture.cancel()
 
 
 def main():
+    if sys.argv[1:2] == ["--add-plan"]:
+        try:
+            day = date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 else date.today()
+            count = add_plan(day.isoformat(), sys.stdin)
+        except (ValueError, sqlite3.Error) as exc:
+            sys.exit(str(exc))
+        print(f"{day} 新增 {count} 项计划")
+        return
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
     with (runtime / "pi-voice-panel.lock").open("a") as lock:
         try:
