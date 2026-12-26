@@ -32,8 +32,8 @@ BG, CARD, BORDER = "#191a24", "#151720", "#45495b"
 WHITE, MUTED, PLUM, LIME = "#f6f4ff", "#c3c4d4", "#cbbbff", "#bdebc3"
 VOICE_CAP = ("#ede7ff", "#a593ef", "#625397")
 SHORTCUT_CAPS = (
-    ("#ffe9f6", "#e3aad0", "#8f5e83"),
     ("#e3f6fe", "#9cc7ec", "#587799"),
+    ("#ffe9f6", "#e3aad0", "#8f5e83"),
     ("#ffedda", "#ebb58a", "#935f43"),
     ("#e3fbea", "#a3d6b4", "#577c69"),
 )
@@ -435,9 +435,9 @@ class Panel:
         self.text(x+24, y+248, "松手后检查文字", 14, "#322851")
         self.register_key(x, y, w, h, face, "record")
         shortcuts = (
-            ("新对话", "打开空白 Codex 对话", "plus", self.open_new_chat),
             ("拍照传图", "拍照后选择接收位置", "camera", self.show_camera),
-            ("月下计时", "正计时  ·  30 / 40 分钟", "timer", self.show_timer),
+            ("新对话", "打开空白 Codex 对话", "plus", self.open_new_chat),
+            ("计时器", "正计时  ·  30 / 40 分钟", "timer", self.show_timer),
             ("每日清单", "查看计划，勾选完成", "plan", self.show_plan),
         )
         for i, (title, detail, icon, action) in enumerate(shortcuts):
@@ -454,7 +454,7 @@ class Panel:
     def show_timer(self):
         self.clear()
         self.state = "timer"
-        self.header("月下计时")
+        self.header("计时器")
         self.round_rect(26, 70, 360, 337, 24, "#171525", "#4d4463")
         for x, y, r in ((64, 116, 2), (97, 99, 1), (310, 368, 2), (346, 341, 1),
                         (61, 349, 1), (350, 122, 2), (72, 167, 1), (330, 101, 1)):
