@@ -51,6 +51,14 @@ PLAN
 
 给指定日期写计划时，在 `--add-plan` 后加上 `YYYY-MM-DD` 格式的日期。面板打开时清单会自动刷新，跨日后显示新一天的计划。写入计划不依赖 Mac 桥接。
 
+## 中英文混合转写
+
+按住录音或重录，等界面显示「正在听 · 请说话」后开口。面板只在按住时启动录音，无法补回麦克风就绪前说的字。
+
+预览使用多语种 Base。可将 [Whisper Small Q5_1](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small-q5_1.bin) 放在树莓派的 `~/whisper.cpp/models/ggml-small-q5_1.bin`，松手后自动用它生成最终稿，未安装时沿用 Base。初始提示包含常用技术名词。实时预览与最终稿可能不同，发送前请核对。
+
+如果 Mac 使用 iCloud 优化储存，建议将启动文件保存在本地目录，避免启动时等待下载。终端显示「SSH 隧道已连接」后请保持窗口打开。
+
 ## 数据怎么走
 
 ```text

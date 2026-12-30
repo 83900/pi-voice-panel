@@ -51,6 +51,7 @@ def run(destination):
         key_file = directory / "bridge.key"
         key_file.write_text(key)
         key_file.chmod(0o600)
+        print("正在读取面板文件并连接树莓派…", flush=True)
         with (HERE / "pi_panel.py").open("rb") as source:
             subprocess.run(
                 SSH + [destination, f'umask 077; mkdir -p "{INSTALL}" && '
@@ -80,12 +81,12 @@ def run(destination):
                        f'mv "{INSTALL}/bridge.upload" "{INSTALL}/bridge.key"'],
                 input=key.encode(), check=True,
             )
-            print("正在连接树莓派。连接期间可从树莓派桌面随时打开或退出面板。", flush=True)
+            print("正在建立隧道，请保持这个终端窗口打开。", flush=True)
             while bridge.poll() is None:
                 tunnel = subprocess.Popen(
                     SSH + ["-tt", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
                            "-o", "ServerAliveCountMax=3", "-R", "127.0.0.1:47631:127.0.0.1:47630",
-                           destination, f'export DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/$(id -u); '
+                           destination, f'echo "SSH 隧道已连接。"; export DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/$(id -u); '
                                         f'nohup /usr/bin/python3 "{INSTALL}/pi_panel.py" '
                                         f'</dev/null >>"{INSTALL}/panel.log" 2>&1 & exec sleep infinity'],
                     stdin=subprocess.DEVNULL,

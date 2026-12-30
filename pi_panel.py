@@ -127,20 +127,27 @@ class CameraPreview:
 def transcribe(directory, pcm, finishing=None):
     preview = finishing is not None
     filename = directory / ("preview" if preview else "final")
+    # Pad 300 ms before speech and 200 ms after it for words at the boundaries.
+    pcm = bytes(9600) + pcm + bytes(6400)
     with wave.open(str(filename.with_suffix(".wav")), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         wav.writeframes(pcm[:len(pcm) // 2 * 2])
     # 16 kHz mono PCM holds 640 bytes per Whisper audio-context frame.
     frames = (len(pcm) + 639) // 640
     context = min(1500, max(256 if preview else 384, ((frames + 120 + 127) // 128) * 128))
+    model = WHISPER / "models/ggml-small-q5_1.bin"
+    use_small = not preview and model.is_file()
+    if not use_small:
+        model = WHISPER / "models/ggml-base.bin"
     command = [
-        str(WHISPER / "build/bin/whisper-cli"), "-m", str(WHISPER / "models/ggml-base.bin"),
+        str(WHISPER / "build/bin/whisper-cli"), "-m", str(model),
         "-f", str(filename.with_suffix(".wav")), "-l", "zh", "-t", "4", "-nt", "-np",
         "-ac", str(context),
-        "-otxt", "-of", str(filename), "--prompt", "请用简体中文记录这段话。",
+        "-otxt", "-of", str(filename), "--prompt", "简体中文，保留英文原名。Codex、ChatGPT、OpenAI、Antigravity、GitHub、Python、Whisper、Mac、SSH、API。",
     ]
-    if preview:
+    if preview or use_small:
         command.extend(["-bs", "1", "-bo", "1"])
+    if preview:
         with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
             deadline = time.monotonic() + 12
             while child.poll() is None:
@@ -172,7 +179,8 @@ class Capture:
         try:
             self.process = subprocess.Popen([
                 "arecord", "-q", "-D", os.environ.get("PI_VOICE_AUDIO_DEVICE", "default"), "-t", "raw",
-                "-f", "S16_LE", "-c", "1", "-r", "16000", "-d", "30", str(self.raw),
+                "-f", "S16_LE", "-c", "1", "-r", "16000",
+                "--period-time=20000", "--buffer-time=100000", "-d", "30", str(self.raw),
             ], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             self.temp.cleanup()
@@ -196,9 +204,9 @@ class Capture:
             with self.raw.open("rb") as file:
                 file.seek(max(0, self.raw.stat().st_size - 3200))
                 samples = file.read(3200)
-            return min(1, volume(samples) / 3500)
+            return min(1, volume(samples) / 3500) if samples else None
         except OSError:
-            return 0
+            return None
 
     def run(self):
         try:
@@ -766,7 +774,7 @@ class Panel:
         if self.prefix and not self.prefix.endswith("\n"):
             self.prefix += "\n"
         self.state = "recording"
-        self.editor("正在听", self.prefix, "实时转写", animated=True)
+        self.editor("语音输入", self.prefix, "正在启动麦克风…", animated=True)
         self.draft.configure(state="disabled")
         self.canvas.grab_set()
 
@@ -1073,6 +1081,10 @@ class Panel:
             seconds = min(30, int(time.monotonic() - self.capture.started))
             self.canvas.itemconfigure(self.clock, text=f"00:{seconds:02}")
             level = self.capture.level()
+            if level is not None:
+                self.canvas.itemconfigure(self.editor_label, text="正在听 · 请说话")
+            else:
+                level = 0
             for i, item in enumerate(self.meter):
                 self.canvas.itemconfigure(item, fill=ORANGE if i < level*15 else BORDER)
         self.root.after(75, self.poll)
